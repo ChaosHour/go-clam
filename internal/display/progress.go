@@ -80,27 +80,29 @@ func (pt *ProgressTracker) LogResult(message string, isClean bool, isError bool)
 	pt.Bar.Add(1)
 }
 
-// Finish completes the progress tracking and shows final statistics
-func (pt *ProgressTracker) Finish(filesScanned, clean, infected, errors int64) {
+// Finish completes the progress tracking and shows final statistics. When
+// interrupted is true the scan was cancelled and the summary says so, so a
+// partial result is never presented as a complete one.
+func (pt *ProgressTracker) Finish(filesScanned, clean, infected, errors int64, interrupted bool) {
 	pt.OutputMutex.Lock()
 	defer pt.OutputMutex.Unlock()
 
 	// Ensure the bar shows 100% completion (skip when the total was never
-	// learned, e.g. a scan cancelled during streaming discovery)
-	if pt.Total > 0 && !pt.Bar.IsFinished() {
+	// learned, or the scan was cancelled and is not complete)
+	if !interrupted && pt.Total > 0 && !pt.Bar.IsFinished() {
 		pt.Bar.Set(pt.Total)
 	}
 
-	// Now finish and clear the bar
-	pt.Bar.Finish()
+	// Now finish and clear the bar. Finishing fills it to 100%, which would
+	// misrepresent a cancelled scan, so an interrupted bar is only cleared.
+	if !interrupted {
+		pt.Bar.Finish()
+	}
 
 	// Clear the progress bar line and move to next line
 	fmt.Print("\r\033[K\n")
 
-	elapsedTime := time.Since(pt.StartTime)
-	fmt.Printf("%s Scan complete. Scanned %d files in %s (%.2f files/sec)\n",
-		Green("[+]"), filesScanned, elapsedTime,
-		float64(filesScanned)/elapsedTime.Seconds())
+	fmt.Println(summaryLine(filesScanned, time.Since(pt.StartTime), interrupted))
 	fmt.Printf("    %s: %d   %s: %d   %s: %d\n",
 		Green("Clean"), clean, Red("Infected"), infected, Yellow("Errors"), errors)
 
@@ -128,4 +130,15 @@ func (pt *ProgressTracker) LogVerbose(message string) {
 		return
 	}
 	pt.LogInfo(message)
+}
+
+// summaryLine renders the headline of the final summary.
+func summaryLine(filesScanned int64, elapsed time.Duration, interrupted bool) string {
+	rate := float64(filesScanned) / elapsed.Seconds()
+	if interrupted {
+		return fmt.Sprintf("%s Scan interrupted - results are incomplete. Scanned %d files in %s (%.2f files/sec)",
+			Red("[!]"), filesScanned, elapsed, rate)
+	}
+	return fmt.Sprintf("%s Scan complete. Scanned %d files in %s (%.2f files/sec)",
+		Green("[+]"), filesScanned, elapsed, rate)
 }

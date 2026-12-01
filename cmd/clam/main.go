@@ -40,6 +40,7 @@ var (
 	concurrency   = flag.Int("concurrency", 0, "Number of concurrent scans (0 = auto)")
 	fastMode      = flag.Bool("fast", false, "Enable fast mode (skip freshclam update, minimal output)")
 	forceUpdate   = flag.Bool("update", false, "Force a virus definition update even if definitions are fresh")
+	noQuarantine  = flag.Bool("no-quarantine", false, "Report infected files without moving them to ~/infected")
 )
 
 // Define a custom flag type to handle multiple string values
@@ -133,25 +134,42 @@ func getHomeDir() (string, error) {
 	return home, nil
 }
 
-// Check that the infected directory exists and create it if it doesn't,
-// returning its path so it is resolved once for the whole run.
-func checkInfectedDir() (string, error) {
+// infectedDirPath returns the quarantine directory (~/infected), resolved
+// once for the whole run. Discovery skips it even when -no-quarantine is set.
+func infectedDirPath() (string, error) {
 	home, err := getHomeDir()
 	if err != nil {
 		return "", err
 	}
+	return filepath.Join(home, "infected"), nil
+}
 
-	infectedDir := filepath.Join(home, "infected")
-	if _, err := os.Stat(infectedDir); os.IsNotExist(err) {
-		fmt.Println(yellow("[*]"), "Creating infected directory:", infectedDir)
-		if err := os.Mkdir(infectedDir, 0755); err != nil {
-			return "", fmt.Errorf("error creating infected directory: %w", err)
+// ensureInfectedDir creates the quarantine directory as 0700, or tightens an
+// existing one to 0700, so other users cannot read quarantined malware or
+// the manifest.
+func ensureInfectedDir(dir string) error {
+	info, err := os.Stat(dir)
+	if os.IsNotExist(err) {
+		fmt.Println(yellow("[*]"), "Creating infected directory:", dir)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			return fmt.Errorf("error creating infected directory: %w", err)
 		}
-	} else {
-		// Using green for a successful message
-		fmt.Println(green("[+]"), "Infected directory ready")
+		return nil
 	}
-	return infectedDir, nil
+	if err != nil {
+		return fmt.Errorf("error checking infected directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s exists but is not a directory", dir)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		if err := os.Chmod(dir, 0700); err != nil {
+			return fmt.Errorf("error restricting infected directory permissions: %w", err)
+		}
+		fmt.Println(yellow("[*]"), "Restricted infected directory permissions to 0700")
+	}
+	fmt.Println(green("[+]"), "Infected directory ready")
+	return nil
 }
 
 // create a function to get how many cores are available on the system and set the number of threads to half of that number
@@ -170,44 +188,122 @@ func getThreads() int {
 	return cores
 }
 
+// manifestName is the quarantine log inside the quarantine directory. It
+// is never used as a destination for a quarantined file.
+const manifestName = "quarantine.log"
+
 // quarantine moves an infected file into the quarantine directory, adding
 // a numeric suffix instead of overwriting an existing entry and falling
-// back to copy+delete when the rename crosses filesystems.
-func quarantine(file, dir string) (string, error) {
+// back to copy+delete when the rename crosses filesystems. The moved file
+// is made read-only for its owner (0400) so it can no longer be executed,
+// and a manifest line records where it came from.
+//
+// A non-empty dest means the file was moved; err can still be set when a
+// step after the move (chmod, manifest) failed.
+func quarantine(file, dir, signature string) (string, error) {
 	base := filepath.Base(file)
-	dest := filepath.Join(dir, base)
-	for i := 1; ; i++ {
+	var dest string
+	for i := 0; ; i++ {
+		name := base + suffix(i)
+		if name == manifestName {
+			continue // never write a quarantined file over the manifest
+		}
+		dest = filepath.Join(dir, name)
 		if _, err := os.Lstat(dest); os.IsNotExist(err) {
 			break
 		}
-		dest = filepath.Join(dir, fmt.Sprintf("%s.%d", base, i))
 	}
 
+	if err := moveFile(file, dest); err != nil {
+		return "", err
+	}
+
+	var errs []string
+	if err := os.Chmod(dest, 0400); err != nil {
+		errs = append(errs, "making quarantined file read-only: "+err.Error())
+	}
+	if err := appendManifest(dir, file, dest, signature); err != nil {
+		errs = append(errs, "writing quarantine manifest: "+err.Error())
+	}
+	if len(errs) > 0 {
+		return dest, fmt.Errorf("quarantined to %s, but %s", dest, strings.Join(errs, "; "))
+	}
+	return dest, nil
+}
+
+// suffix returns the collision suffix for attempt i (none for 0).
+func suffix(i int) string {
+	if i == 0 {
+		return ""
+	}
+	return fmt.Sprintf(".%d", i)
+}
+
+// appendManifest records one quarantine as a tab-separated line: time
+// (RFC 3339), signature, original absolute path, quarantined path.
+func appendManifest(dir, file, dest, signature string) error {
+	orig, err := filepath.Abs(file)
+	if err != nil {
+		orig = file
+	}
+	f, err := os.OpenFile(filepath.Join(dir, manifestName), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	line := strings.Join([]string{time.Now().Format(time.RFC3339), signature, orig, dest}, "\t") + "\n"
+	if _, err := f.WriteString(line); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// moveFile renames file to dest, falling back to copy+delete when the
+// rename crosses filesystems.
+func moveFile(file, dest string) error {
 	if err := os.Rename(file, dest); err == nil {
-		return dest, nil
+		return nil
 	}
 
 	in, err := os.Open(file)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0400)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
 		os.Remove(dest)
-		return "", err
+		return err
 	}
 	if err := out.Close(); err != nil {
-		return "", err
+		os.Remove(dest)
+		return err
 	}
 	if err := os.Remove(file); err != nil {
-		return "", fmt.Errorf("copied to %s but failed to remove original: %w", dest, err)
+		return fmt.Errorf("copied to %s but failed to remove original: %w", dest, err)
 	}
-	return dest, nil
+	return nil
+}
+
+// exitCode follows the clamscan convention so cron/CI can react: 1 when
+// infections were found, 130 when the scan was interrupted (the result is
+// incomplete, so it must not read as clean), 2 when errors occurred, and
+// 0 only for a complete, clean scan. Infections win over an interruption
+// because they are the more urgent signal.
+func exitCode(infected, errors int64, interrupted bool) int {
+	switch {
+	case infected > 0:
+		return 1
+	case interrupted:
+		return 130
+	case errors > 0:
+		return 2
+	}
+	return 0
 }
 
 // discoveryStats counts files that were seen but not queued for scanning,
@@ -569,9 +665,14 @@ func main() {
 		}
 	}
 
-	// Create infected directory if it doesn't exist
-	infectedDir, err := checkInfectedDir()
+	// Resolve the quarantine directory; create it only when quarantining
+	infectedDir, err := infectedDirPath()
 	if err != nil {
+		logger.Fatalf("Failed to resolve infected directory: %v", err)
+	}
+	if *noQuarantine {
+		fmt.Println(yellow("[*]"), "Quarantine disabled (-no-quarantine): infected files are reported but not moved")
+	} else if err := ensureInfectedDir(infectedDir); err != nil {
 		logger.Fatalf("Failed to check infected directory: %v", err)
 	}
 
@@ -698,11 +799,16 @@ func main() {
 				}
 				// Quarantine in Go so clamscan and clamd modes behave
 				// identically.
-				if dest, qerr := quarantine(result.File, infectedDir); qerr != nil {
+				if *noQuarantine {
+					continue
+				}
+				dest, qerr := quarantine(result.File, infectedDir, result.Signature)
+				if dest != "" {
+					progressTracker.LogInfo("Quarantined: " + result.File + " -> " + dest)
+				}
+				if qerr != nil {
 					errorCount++
 					progressTracker.LogInfo("Failed to quarantine " + result.File + ": " + qerr.Error())
-				} else {
-					progressTracker.LogInfo("Quarantined: " + result.File + " -> " + dest)
 				}
 			}
 		}
@@ -799,15 +905,11 @@ func main() {
 	close(resultChan)
 	<-processorDone
 
-	// Show final statistics
-	progressTracker.Finish(filesProcessed, cleanCount, infectedCount, errorCount)
+	// Show final statistics; a cancelled scan is incomplete and says so
+	interrupted := ctx.Err() != nil
+	progressTracker.Finish(filesProcessed, cleanCount, infectedCount, errorCount, interrupted)
 
-	// Follow the clamscan exit-code convention so cron/CI can react:
-	// 0 = clean, 1 = infections found, 2 = errors occurred.
-	switch {
-	case infectedCount > 0:
-		os.Exit(1)
-	case errorCount > 0:
-		os.Exit(2)
+	if code := exitCode(infectedCount, errorCount, interrupted); code != 0 {
+		os.Exit(code)
 	}
 }

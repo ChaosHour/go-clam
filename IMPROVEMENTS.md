@@ -14,6 +14,8 @@ Goal: make scans faster and make sure what we report as "scanned" is actually sc
 
 **#16 (2026-10-17, `feature/fdpass`):** most of the ~96k errors in a full home-directory `-clamd` scan were clamd being refused by macOS privacy protection (TCC): the Homebrew clamd service has no Full Disk Access, so `SCAN <path>` failed for `~/Library/Mail`, `Messages`, `Safari`, and the like, while `clamdscan --fdpass` on the same files worked. clamd mode now opens each file in go-clam and passes the descriptor with `FILDES` (SCM_RIGHTS) by default; the `fd[N]` in clamd's reply is replaced by the scanned path, and request-id tracking from #15 keeps the session in step. Files go-clam itself cannot open fail locally without a clamd round trip. `-fdpass=false` restores path-based `SCAN`. On `~/Library/Safari`, errors went from 49 to 0.
 
+**#17–#19 (2026-11-30, `feature/fdpass`):** a cancelled scan (SIGINT/SIGTERM) printed "Scan complete" and exited 0 when nothing had been flagged yet, so cron read an interrupted scan as clean. It now prints "Scan interrupted - results are incomplete", leaves the progress bar unfilled, and exits 130 (infections still take precedence with 1) (#17). Quarantine can be turned off with `-no-quarantine`, which reports detections without moving files; `~/infected` is then not created (#18). Quarantined files are made `0400`, `~/infected` is created or tightened to `0700`, and each move is appended to `~/infected/quarantine.log` (time, signature, original path, destination). A file that shares the manifest's name is given a suffix so it can never overwrite the log (#19).
+
 ## Priority summary
 
 | # | Priority | Issue | Impact |
@@ -32,6 +34,9 @@ Goal: make scans faster and make sure what we report as "scanned" is actually sc
 | 12 | P3 ✅ done | Per-file `getHomeDir()` / `os.Stat(dir)` calls, unused struct fields | Minor waste |
 | 15 | P0 ✅ done | clamd duplicate ERROR replies desync the IDSESSION reply stream | Clean files flagged and quarantined; real infections can be reported clean |
 | 16 | P1 ✅ done | clamd opens files itself and is blocked by macOS privacy protection | Large parts of a home-directory scan silently become errors instead of being scanned |
+| 17 | P1 ✅ done | Interrupted scan exits 0 and prints "Scan complete" | Cron/CI treats a partial scan as clean |
+| 18 | P1 ✅ done | Quarantine is mandatory, with no report-only mode | False positives and app data stores (Mail, Messages) get moved with no opt-out |
+| 19 | P2 ✅ done | Quarantined files keep their mode, `~/infected` is 0755, no record of origin | Malware stays executable and world-readable; restoring a false positive means guessing its path |
 
 ---
 

@@ -110,7 +110,7 @@ go-clam prints a per-reason breakdown of skipped files after discovery, e.g.:
 - `-include` and `-exclude` cannot be combined: `-include` already restricts scanning to the listed extensions, so an additional `-exclude` could never remove anything further. go-clam exits with an error if both are given.
 - When `-include` is used, files **without** any extension are skipped, since they can never match an extension list. Drop `-include` to scan extensionless files.
 - Symbolic links are never followed. A symlink to a file or directory outside the scanned tree is counted as "non-regular" and skipped; scan the link target's location directly if you need it covered.
-- Exit codes follow the clamscan convention: `0` = all clean, `1` = infections found, `2` = errors occurred. Cron jobs and CI pipelines can react to these directly.
+- Exit codes follow the clamscan convention: `0` = all clean, `1` = infections found, `2` = errors occurred. An interrupted scan (Ctrl-C / SIGTERM) exits `130` so a partial scan never reads as clean; infections found before the interruption still exit `1`. Cron jobs and CI pipelines can react to these directly.
 
 ## Using Multiple Directories
 
@@ -144,7 +144,7 @@ In clamd mode, scanning starts while discovery is still running, so the progress
 [*] Discovery complete: X files to scan (skipped N: 1 non-regular, 1 empty)
 ```
 
-- Files detected as infected are shown in red with the matching signature (`File is infected: <file> (<signature>)`) and quarantined immediately (`Quarantined: <file> -> ~/infected/<file>`)
+- Files detected as infected are shown in red with the matching signature (`File is infected: <file> (<signature>)`) and quarantined immediately (`Quarantined: <file> -> ~/infected/<file>`), unless `-no-quarantine` is set (see [Quarantine](#quarantine))
 - At the end of the scan you'll see performance statistics and per-verdict counts:
 
 ```bash
@@ -152,7 +152,27 @@ In clamd mode, scanning starts while discovery is still running, so the progress
     Clean: 200   Infected: 1   Errors: 0
 ```
 
-- The exit code reflects the outcome: `0` all clean, `1` infections found, `2` errors occurred
+- An interrupted scan ends with `[!] Scan interrupted - results are incomplete.` instead of `Scan complete`
+- The exit code reflects the outcome: `0` all clean, `1` infections found, `2` errors occurred, `130` interrupted before finishing
+
+## Quarantine
+
+By default every detection is moved into `~/infected`:
+
+- The directory is created with mode `0700`; an existing, more open directory is tightened to `0700`.
+- Each quarantined file is made read-only for its owner (`0400`), so it can no longer be executed.
+- A name collision gets a numeric suffix (`eicar.com.1`) instead of overwriting an earlier entry.
+- Every move is appended to `~/infected/quarantine.log` as a tab-separated line: time (RFC 3339), signature, original absolute path, quarantined path. Use it to restore a false positive:
+
+```bash
+# Show where quarantined files came from
+column -t -s $'\t' ~/infected/quarantine.log
+
+# Restore one (after confirming it is a false positive)
+chmod 600 ~/infected/report.pdf && mv ~/infected/report.pdf /original/path/report.pdf
+```
+
+Use `-no-quarantine` to only report detections without moving anything. That's the safer choice for a first scan of a new tree, and when scanning application data stores such as `~/Library/Mail` or `~/Library/Messages`, where moving a file out can damage the app's database. The exit code is still `1` when infections are found.
 
 ## Recommended Scanning Strategy
 
@@ -309,7 +329,7 @@ sudo ./bin/go-clam -d /var/www -d /etc
 **Important safety precautions when running as root:**
 
 - Be extremely careful with the `-max-size` and exclude settings
-- Consider using `--move` with caution or disable it when scanning system files
+- Use `-no-quarantine` when scanning system files, so detections are reported instead of moved
 - Always review the results carefully before taking action
 
 **Note:** When running with sudo, the infected files will be moved to the root user's ~/infected directory, not your user's home directory.
@@ -326,7 +346,7 @@ The client now matches every reply to its request id, discards duplicates, and a
 clamdscan --fdpass /path/to/flagged/file
 ```
 
-Files quarantined by an affected version can be rescanned in `~/infected` with `clamscan ~/infected/*` and restored if clean.
+Files quarantined by an affected version can be rescanned in `~/infected` with `clamscan ~/infected/*` and restored if clean. Files quarantined by current versions are listed with their original path in `~/infected/quarantine.log` (see [Quarantine](#quarantine)).
 
 ### Many "Operation not permitted" / "Can't open file" Errors in clamd Mode
 
@@ -435,6 +455,8 @@ Usage of go-clam:
         files without an extension are then skipped)
   -max-size int
         Maximum file size to scan in MB (0 for unlimited) (default 100)
+  -no-quarantine
+        Report infected files without moving them to ~/infected
   -skip-hidden
         Skip hidden files and directories
   -update
