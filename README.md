@@ -110,7 +110,7 @@ go-clam prints a per-reason breakdown of skipped files after discovery, e.g.:
 - `-include` and `-exclude` cannot be combined: `-include` already restricts scanning to the listed extensions, so an additional `-exclude` could never remove anything further. go-clam exits with an error if both are given.
 - When `-include` is used, files **without** any extension are skipped, since they can never match an extension list. Drop `-include` to scan extensionless files.
 - Symbolic links are never followed. A symlink to a file or directory outside the scanned tree is counted as "non-regular" and skipped; scan the link target's location directly if you need it covered.
-- Exit codes follow the clamscan convention: `0` = all clean, `1` = infections found, `2` = errors occurred. An interrupted scan (Ctrl-C / SIGTERM) exits `130` so a partial scan never reads as clean; infections found before the interruption still exit `1`. Cron jobs and CI pipelines can react to these directly.
+- Exit codes follow the clamscan convention: `0` = all clean, `1` = infections found, `2` = errors occurred. An interrupted scan (Ctrl-C / SIGTERM) exits `130` so a partial scan never reads as clean; infections found before the interruption still exit `1`. The first signal lets in-flight files finish; a second one quits immediately. Cron jobs and CI pipelines can react to these directly.
 
 ## Using Multiple Directories
 
@@ -152,7 +152,8 @@ In clamd mode, scanning starts while discovery is still running, so the progress
     Clean: 200   Infected: 1   Errors: 0
 ```
 
-- An interrupted scan ends with `[!] Scan interrupted - results are incomplete.` instead of `Scan complete`
+- An interrupted scan ends with `[!] Scan interrupted - results are incomplete.` instead of `Scan complete`. Press Ctrl-C a second time to quit without waiting for in-flight files.
+- If a `clamscan` process dies partway through its batch (database load failure, killed for memory), every file it never reached is reported as `Error scanning: not scanned: clamscan exited before reaching <file>`, so the error count shows exactly how much went unscanned
 - The exit code reflects the outcome: `0` all clean, `1` infections found, `2` errors occurred, `130` interrupted before finishing
 
 ## Quarantine
@@ -198,7 +199,9 @@ For optimal performance and thorough scanning:
 
 ## Using clamd for Faster Scanning
 
-The `-clamd` option significantly improves scanning speed, but requires proper setup:
+The `-clamd` option significantly improves scanning speed, but requires proper setup.
+
+Each file gets at most `-clamd-timeout` (default `5m`) for clamd to answer. A file that takes longer, such as a pathological archive, is reported as `clamd did not answer within 5m0s` and the worker moves on, rather than hanging the scan. It is not retried, since it would most likely time out again. Raise the limit for very large archives, or use `-clamd-timeout 0` to wait indefinitely. With `-fdpass`, a path that turned into a FIFO or device after discovery is rejected as `not a regular file` instead of being handed to clamd.
 
 ### Setting up clamd on macOS
 
@@ -437,6 +440,9 @@ Usage of go-clam:
         Path to clamscan binary (default "clamscan")
   -clamd
         Use clamd socket instead of clamscan (faster)
+  -clamd-timeout duration
+        In clamd mode, give up on a file clamd has not answered for after
+        this long (0 = no limit) (default 5m0s)
   -socket string
         Path to clamd socket (default "/var/run/clamav/clamd.sock")
   -fdpass
@@ -449,7 +455,7 @@ Usage of go-clam:
   -freshclam string
         Path to freshclam binary (default "freshclam")
   -fast
-        Enable fast mode (skip freshclam update, minimal output)
+        Skip the virus definition freshness check and update (-update still forces one)
   -include value
         Only scan these file extensions (can be specified multiple times;
         files without an extension are then skipped)

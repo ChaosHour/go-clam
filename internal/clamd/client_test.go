@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestParseSessionReply(t *testing.T) {
@@ -292,5 +294,76 @@ func TestScanFile(t *testing.T) {
 	// Path-based and descriptor-based scans share one session
 	if res, err := c.Scan("/d/a"); err != nil || !res.Clean {
 		t.Errorf("SCAN after FILDES: got clean=%v err=%v", res.Clean, err)
+	}
+}
+
+// A scan clamd never answers must fail after Timeout instead of hanging,
+// must not be retried, and must leave the client usable for the next file.
+func TestScanTimeout(t *testing.T) {
+	var hungCalls atomic.Int32
+	sock := fakeClamd(t, func(id int, path string) []string {
+		if path == "/d/hang" {
+			hungCalls.Add(1)
+			return nil // never reply
+		}
+		return []string{path + ": OK"}
+	})
+
+	c, err := Dial(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Timeout = 100 * time.Millisecond
+
+	start := time.Now()
+	_, err = c.Scan("/d/hang")
+	if err == nil || !strings.Contains(err.Error(), "did not answer within 100ms") {
+		t.Fatalf("expected a timeout error, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("timeout took %s", elapsed)
+	}
+	if n := hungCalls.Load(); n != 1 {
+		t.Errorf("hung scan was sent %d times, want 1 (no retry after a timeout)", n)
+	}
+
+	// The next scan reconnects and works normally
+	if res, err := c.Scan("/d/ok"); err != nil || !res.Clean {
+		t.Errorf("scan after timeout: clean=%v err=%v", res.Clean, err)
+	}
+}
+
+// A path that is a FIFO by the time ScanFile opens it is rejected locally,
+// so clamd is never handed a descriptor it would block reading.
+func TestScanFileRejectsNonRegular(t *testing.T) {
+	sock := fakeClamd(t, func(id int, path string) []string {
+		return []string{path + ": OK"}
+	})
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	clean := filepath.Join(dir, "clean")
+	if err := os.WriteFile(clean, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := Dial(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Timeout = 2 * time.Second
+
+	_, err = c.ScanFile(fifo)
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected a not-a-regular-file error, got %v", err)
+	}
+
+	// The session is still in step for the next file
+	if res, err := c.ScanFile(clean); err != nil || !res.Clean {
+		t.Errorf("clean after FIFO: clean=%v err=%v", res.Clean, err)
 	}
 }

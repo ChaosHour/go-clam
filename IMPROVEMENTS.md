@@ -16,6 +16,8 @@ Goal: make scans faster and make sure what we report as "scanned" is actually sc
 
 **#17–#19 (2026-11-30, `feature/fdpass`):** a cancelled scan (SIGINT/SIGTERM) printed "Scan complete" and exited 0 when nothing had been flagged yet, so cron read an interrupted scan as clean. It now prints "Scan interrupted - results are incomplete", leaves the progress bar unfilled, and exits 130 (infections still take precedence with 1) (#17). Quarantine can be turned off with `-no-quarantine`, which reports detections without moving files; `~/infected` is then not created (#18). Quarantined files are made `0400`, `~/infected` is created or tightened to `0700`, and each move is appended to `~/infected/quarantine.log` (time, signature, original path, destination). A file that shares the manifest's name is given a suffix so it can never overwrite the log (#19).
 
+**#20–#23 (2026-11-30, `fix/clamd-timeouts-batch-accounting`):** clamd commands had no deadline, so a file clamd never answered hung its worker, and Ctrl-C, forever. Each command now gets `-clamd-timeout` (default 5m; PING/RELOAD get 30s, dialing 10s); a timed-out file is reported and not retried, and the worker reconnects for the next file (#20). `ScanFile` checks with `fstat` that it opened a regular file, so a path swapped for a FIFO or device after discovery is never handed to clamd (#21). When a clamscan batch process dies partway, each file it never printed a verdict for is reported as its own "not scanned" error (paths compared after resolving symlinks, since clamscan prints real paths), instead of one error for the whole chunk (#22). `-fast` help text no longer promises "minimal output", and a second SIGINT/SIGTERM exits immediately with 130 (#23).
+
 ## Priority summary
 
 | # | Priority | Issue | Impact |
@@ -37,6 +39,10 @@ Goal: make scans faster and make sure what we report as "scanned" is actually sc
 | 17 | P1 ✅ done | Interrupted scan exits 0 and prints "Scan complete" | Cron/CI treats a partial scan as clean |
 | 18 | P1 ✅ done | Quarantine is mandatory, with no report-only mode | False positives and app data stores (Mail, Messages) get moved with no opt-out |
 | 19 | P2 ✅ done | Quarantined files keep their mode, `~/infected` is 0755, no record of origin | Malware stays executable and world-readable; restoring a false positive means guessing its path |
+| 20 | P1 ✅ done | No deadline on clamd commands | One file clamd never answers hangs a worker and blocks Ctrl-C |
+| 21 | P3 ✅ done | `ScanFile` doesn't check what it opened | A path swapped for a FIFO after discovery could block clamd |
+| 22 | P2 ✅ done | A clamscan batch that dies counts as one error | Summary hides how many files went unscanned |
+| 23 | P3 ✅ done | `-fast` help text wrong; second Ctrl-C ignored | Misleading docs; no way to quit without waiting |
 
 ---
 
