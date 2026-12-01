@@ -5,17 +5,28 @@ package clamd
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
+
+// dialTimeout bounds connecting to the clamd socket.
+const dialTimeout = 10 * time.Second
 
 // Client is a single clamd connection running an IDSESSION. It is not safe
 // for concurrent use; give each worker its own Client.
 type Client struct {
+	// Timeout bounds each command: sending it and receiving its reply.
+	// A scan that takes longer is abandoned and its session dropped,
+	// so one pathological file cannot hang a worker forever. Zero
+	// means no limit.
+	Timeout time.Duration
+
 	socketPath string
 	conn       net.Conn
 	br         *bufio.Reader
@@ -39,7 +50,7 @@ func Dial(socketPath string) (*Client, error) {
 }
 
 func (c *Client) connect() error {
-	conn, err := net.Dial("unix", c.socketPath)
+	conn, err := net.DialTimeout("unix", c.socketPath, dialTimeout)
 	if err != nil {
 		return err
 	}
@@ -69,6 +80,11 @@ func (c *Client) command(cmd string, f *os.File) (string, error) {
 	}
 	c.lastID++
 	want := c.lastID
+	if c.Timeout > 0 {
+		if err := c.conn.SetDeadline(time.Now().Add(c.Timeout)); err != nil {
+			return "", err
+		}
+	}
 	if _, err := c.conn.Write([]byte("z" + cmd + "\x00")); err != nil {
 		return "", err
 	}
@@ -157,6 +173,15 @@ func (c *Client) ScanFile(path string) (Result, error) {
 		return Result{}, err
 	}
 	defer f.Close()
+	// Check the type of what was actually opened: if the path was swapped
+	// for a FIFO or device since discovery, clamd would block reading it.
+	info, err := f.Stat()
+	if err != nil {
+		return Result{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return Result{}, fmt.Errorf("%s: not a regular file (%s)", path, info.Mode().Type())
+	}
 
 	reply, err := c.retry("FILDES", f)
 	if err != nil {
@@ -173,12 +198,17 @@ func (c *Client) ScanFile(path string) (Result, error) {
 // retry runs a scan command, reconnecting once if the session was dropped
 // (idle timeout, daemon reload) or got out of step. The connection is
 // closed after a second failure so the next call starts a fresh session.
+// A command that ran out of time is not retried: the same file would most
+// likely time out again and double the wait.
 func (c *Client) retry(cmd string, f *os.File) (string, error) {
 	reply, err := c.command(cmd, f)
 	if err == nil {
 		return reply, nil
 	}
 	c.Close()
+	if isTimeout(err) {
+		return "", fmt.Errorf("clamd did not answer within %s", c.Timeout)
+	}
 	if rerr := c.connect(); rerr != nil {
 		return "", err
 	}
@@ -190,11 +220,19 @@ func (c *Client) retry(cmd string, f *os.File) (string, error) {
 	return reply, nil
 }
 
+// isTimeout reports whether err is a network deadline expiry.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 // Close ends the session and closes the connection.
 func (c *Client) Close() error {
 	if c.conn == nil {
 		return nil
 	}
+	// Don't let a lingering or expired command deadline block or skip END
+	c.conn.SetDeadline(time.Now().Add(time.Second))
 	c.conn.Write([]byte("zEND\x00"))
 	err := c.conn.Close()
 	c.conn = nil

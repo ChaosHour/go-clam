@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -357,5 +359,129 @@ func TestExitCode(t *testing.T) {
 		if got := exitCode(tt.infected, tt.errs, tt.interrupted); got != tt.want {
 			t.Errorf("%s: exitCode = %d, want %d", tt.name, got, tt.want)
 		}
+	}
+}
+
+// fakeClamscan installs a stand-in clamscan that prints an OK verdict for
+// the first `answered` files of its --file-list and then exits with code.
+func fakeClamscan(t *testing.T, answered, code int) {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "clamscan")
+	body := `#!/bin/sh
+for a; do case $a in --file-list=*) list=${a#--file-list=};; esac; done
+head -n ` + strconv.Itoa(answered) + ` "$list" | while IFS= read -r f; do echo "$f: OK"; done
+echo "LibClamAV Error: simulated crash" >&2
+exit ` + strconv.Itoa(code) + "\n"
+	if err := os.WriteFile(script, []byte(body), 0755); err != nil {
+		t.Fatal(err)
+	}
+	old := *clamscanPath
+	*clamscanPath = script
+	t.Cleanup(func() { *clamscanPath = old })
+}
+
+// runBatch runs one clamscan batch and collects everything it reports.
+func runBatch(t *testing.T, files []string) ([]ScanResult, error) {
+	t.Helper()
+	results := make(chan ScanResult, len(files)*2)
+	err := runClamscanBatch(context.Background(), files, results)
+	close(results)
+	var got []ScanResult
+	for r := range results {
+		got = append(got, r)
+	}
+	return got, err
+}
+
+func batchFiles(t *testing.T, n int) []string {
+	t.Helper()
+	dir := t.TempDir()
+	var files []string
+	for i := 0; i < n; i++ {
+		f := filepath.Join(dir, "f"+strconv.Itoa(i))
+		if err := os.WriteFile(f, []byte("x"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	return files
+}
+
+// When clamscan dies partway, every file it never reached is reported as
+// its own error, so the summary counts show the unscanned part.
+func TestRunClamscanBatchReportsUnscannedFiles(t *testing.T) {
+	files := batchFiles(t, 3)
+	fakeClamscan(t, 1, 2)
+
+	got, err := runBatch(t, files)
+	if err == nil || !strings.Contains(err.Error(), "2 of 3 files") {
+		t.Fatalf("expected a batch error naming 2 of 3 unscanned files, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "simulated crash") {
+		t.Errorf("batch error should include clamscan's stderr: %v", err)
+	}
+
+	var clean, unscanned []string
+	for _, r := range got {
+		switch {
+		case r.Error != nil && strings.Contains(r.Error.Error(), "not scanned"):
+			unscanned = append(unscanned, r.File)
+		case r.IsClean:
+			clean = append(clean, r.File)
+		default:
+			t.Errorf("unexpected result: %+v", r)
+		}
+	}
+	if len(clean) != 1 || len(unscanned) != 2 {
+		t.Fatalf("got %d clean and %d unscanned, want 1 and 2", len(clean), len(unscanned))
+	}
+	if unscanned[0] != files[1] || unscanned[1] != files[2] {
+		t.Errorf("unscanned files = %v, want %v", unscanned, files[1:])
+	}
+}
+
+// A successful batch, including exit code 1 (infections found), reports
+// no extra per-file errors.
+func TestRunClamscanBatchSuccessHasNoUnscanned(t *testing.T) {
+	for _, code := range []int{0, 1} {
+		files := batchFiles(t, 3)
+		fakeClamscan(t, 3, code)
+		got, err := runBatch(t, files)
+		if err != nil {
+			t.Errorf("exit %d: unexpected error %v", code, err)
+		}
+		if len(got) != 3 {
+			t.Errorf("exit %d: got %d results, want 3", code, len(got))
+		}
+		for _, r := range got {
+			if r.Error != nil {
+				t.Errorf("exit %d: unexpected per-file error %v", code, r.Error)
+			}
+		}
+	}
+}
+
+// clamscan prints absolute, symlink-resolved paths; files listed through a
+// relative or symlinked path must still match their verdicts.
+func TestUnscannedFiles(t *testing.T) {
+	real := t.TempDir()
+	if r, err := filepath.EvalSymlinks(real); err == nil {
+		real = r
+	}
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(real, name), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	listed := []string{filepath.Join(link, "a"), filepath.Join(link, "b")}
+	seen := map[string]bool{filepath.Join(real, "a"): true}
+	got := unscannedFiles(listed, seen)
+	if len(got) != 1 || got[0] != listed[1] {
+		t.Errorf("unscannedFiles = %v, want [%s]", got, listed[1])
 	}
 }

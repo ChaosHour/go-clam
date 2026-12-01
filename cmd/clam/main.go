@@ -38,9 +38,10 @@ var (
 	maxFileSize   = flag.Int64("max-size", 100, "Maximum file size to scan in MB (0 for unlimited)")
 	skipHidden    = flag.Bool("skip-hidden", false, "Skip hidden files and directories")
 	concurrency   = flag.Int("concurrency", 0, "Number of concurrent scans (0 = auto)")
-	fastMode      = flag.Bool("fast", false, "Enable fast mode (skip freshclam update, minimal output)")
+	fastMode      = flag.Bool("fast", false, "Skip the virus definition freshness check and update (-update still forces one)")
 	forceUpdate   = flag.Bool("update", false, "Force a virus definition update even if definitions are fresh")
 	noQuarantine  = flag.Bool("no-quarantine", false, "Report infected files without moving them to ~/infected")
+	clamdTimeout  = flag.Duration("clamd-timeout", 5*time.Minute, "In clamd mode, give up on a file clamd has not answered for after this long (0 = no limit)")
 )
 
 // Define a custom flag type to handle multiple string values
@@ -97,6 +98,10 @@ func infectedMessage(r ScanResult) string {
 func freshclamCommand(ctx context.Context) *exec.Cmd {
 	return exec.CommandContext(ctx, *freshclamPath, "-v")
 }
+
+// controlTimeout bounds clamd control commands (PING, RELOAD), which
+// answer immediately when the daemon is healthy.
+const controlTimeout = 30 * time.Second
 
 // clamavDBDirs are the common virus-definition locations across platforms
 // and package managers.
@@ -569,12 +574,14 @@ func runClamscanBatch(ctx context.Context, files []string, results chan<- ScanRe
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	seen := make(map[string]bool, len(files)) // files clamscan gave a verdict for
 	for scanner.Scan() {
 		line := scanner.Text()
 		file, v, ok := parseClamscanLine(line)
 		if !ok {
 			continue
 		}
+		seen[file] = true
 		result := ScanResult{File: file, IsClean: v == verdictClean}
 		if v != verdictClean {
 			result.Message = line
@@ -599,10 +606,56 @@ func runClamscanBatch(ctx context.Context, files []string, results chan<- ScanRe
 	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
 		err = nil
 	}
-	if err != nil {
-		return fmt.Errorf("clamscan failed: %v (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+	if err == nil {
+		return nil
 	}
-	return nil
+	if ctx.Err() != nil {
+		return ctx.Err() // interrupted; reported by the summary, not per file
+	}
+
+	// clamscan died partway through its chunk. Report every file it never
+	// reached as an error of its own, so the counts show how much of the
+	// chunk went unscanned instead of a single error for the whole batch.
+	missing := unscannedFiles(files, seen)
+	for _, f := range missing {
+		select {
+		case results <- ScanResult{File: f, Error: fmt.Errorf("not scanned: clamscan exited before reaching %s", f)}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return fmt.Errorf("clamscan failed (%d of %d files in its batch not scanned): %v (stderr: %s)",
+		len(missing), len(files), err, strings.TrimSpace(stderr.String()))
+}
+
+// unscannedFiles returns the files in a batch that clamscan printed no
+// verdict for. clamscan prints absolute, symlink-resolved paths, so both
+// sides are normalized before comparing.
+func unscannedFiles(files []string, seen map[string]bool) []string {
+	got := make(map[string]bool, len(seen))
+	for f := range seen {
+		got[canonicalPath(f)] = true
+	}
+	var missing []string
+	for _, f := range files {
+		if !got[canonicalPath(f)] {
+			missing = append(missing, f)
+		}
+	}
+	return missing
+}
+
+// canonicalPath makes p absolute and resolves symlinks, falling back to
+// the absolute (or original) path when resolution fails.
+func canonicalPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return p
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
 }
 
 // splitChunks divides files into at most n roughly equal chunks.
@@ -650,6 +703,7 @@ func main() {
 		if err != nil {
 			logger.Fatalf("Cannot connect to clamd at %s: %v. Please ensure clamd is running or specify correct socket path with -socket", *clamdSocket, err)
 		}
+		client.Timeout = controlTimeout
 		if err := client.Ping(); err != nil {
 			client.Close()
 			logger.Fatalf("clamd at %s did not answer PING: %v", *clamdSocket, err)
@@ -681,12 +735,15 @@ func main() {
 	defer cancel()
 
 	// Handle OS signals
-	sigChan := make(chan os.Signal, 1)
+	sigChan := make(chan os.Signal, 2) // room for the "quit now" second signal
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigChan
-		logger.Println("Received termination signal. Cleaning up...")
+		logger.Println("Received termination signal. Finishing in-flight files... (signal again to quit immediately)")
 		cancel()
+		<-sigChan
+		logger.Println("Second termination signal. Exiting immediately.")
+		os.Exit(130)
 	}()
 
 	// Update virus definitions only when they are stale (>24h) or when
@@ -721,6 +778,7 @@ func main() {
 				// reload; without this, clamd keeps scanning with the old DB.
 				if *useClamd {
 					if c, cerr := clamd.Dial(*clamdSocket); cerr == nil {
+						c.Timeout = controlTimeout
 						if rerr := c.Reload(); rerr == nil {
 							fmt.Println(yellow("[*]"), "clamd is reloading the virus database")
 						}
@@ -838,6 +896,7 @@ func main() {
 					return
 				}
 				defer client.Close()
+				client.Timeout = *clamdTimeout
 
 				for file := range workerPool {
 					result := scanWithClamd(client, file, *fdPass)
