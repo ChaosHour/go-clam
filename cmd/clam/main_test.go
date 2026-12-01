@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -186,7 +187,7 @@ func TestQuarantine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	dest, err := quarantine(file, qdir)
+	dest, err := quarantine(file, qdir, "Eicar-Test-Signature")
 	if err != nil {
 		t.Fatalf("quarantine failed: %v", err)
 	}
@@ -204,7 +205,7 @@ func TestQuarantine(t *testing.T) {
 	if err := os.WriteFile(file, []byte("payload2"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	dest2, err := quarantine(file, qdir)
+	dest2, err := quarantine(file, qdir, "Eicar-Test-Signature")
 	if err != nil {
 		t.Fatalf("second quarantine failed: %v", err)
 	}
@@ -223,5 +224,138 @@ func TestInfectedMessage(t *testing.T) {
 	}
 	if got, want := infectedMessage(ScanResult{File: "/d/eicar"}), "File is infected: /d/eicar"; got != want {
 		t.Errorf("without signature: got %q, want %q", got, want)
+	}
+}
+
+func TestQuarantineHardening(t *testing.T) {
+	src := t.TempDir()
+	qdir := t.TempDir()
+
+	file := filepath.Join(src, "bad.sh")
+	if err := os.WriteFile(file, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	dest, err := quarantine(file, qdir, "Unix.Test.Sig")
+	if err != nil {
+		t.Fatalf("quarantine failed: %v", err)
+	}
+
+	// The quarantined file must no longer be executable or writable
+	info, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0400 {
+		t.Errorf("quarantined file mode = %o, want 400", perm)
+	}
+
+	// The manifest records time, signature, original path, destination
+	data, err := os.ReadFile(filepath.Join(qdir, manifestName))
+	if err != nil {
+		t.Fatalf("manifest not written: %v", err)
+	}
+	fields := strings.Split(strings.TrimSuffix(string(data), "\n"), "\t")
+	if len(fields) != 4 {
+		t.Fatalf("manifest line has %d fields, want 4: %q", len(fields), data)
+	}
+	if _, err := time.Parse(time.RFC3339, fields[0]); err != nil {
+		t.Errorf("manifest time not RFC 3339: %q", fields[0])
+	}
+	if fields[1] != "Unix.Test.Sig" || fields[2] != file || fields[3] != dest {
+		t.Errorf("manifest fields wrong: %q", fields)
+	}
+	if info, err := os.Stat(filepath.Join(qdir, manifestName)); err == nil && info.Mode().Perm() != 0600 {
+		t.Errorf("manifest mode = %o, want 600", info.Mode().Perm())
+	}
+
+	// A second quarantine appends rather than overwriting
+	if err := os.WriteFile(file, []byte("again"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quarantine(file, qdir, "Unix.Test.Sig"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(filepath.Join(qdir, manifestName))
+	if n := strings.Count(string(data), "\n"); n != 2 {
+		t.Errorf("manifest has %d lines after two quarantines, want 2", n)
+	}
+}
+
+func TestQuarantineNeverOverwritesManifest(t *testing.T) {
+	src := t.TempDir()
+	qdir := t.TempDir()
+
+	// An infected file that happens to share the manifest's name must get
+	// a suffix even before the manifest exists
+	file := filepath.Join(src, manifestName)
+	if err := os.WriteFile(file, []byte("payload"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dest, err := quarantine(file, qdir, "Sig")
+	if err != nil {
+		t.Fatalf("quarantine failed: %v", err)
+	}
+	if dest == filepath.Join(qdir, manifestName) {
+		t.Fatal("infected file was written to the manifest path")
+	}
+	if data, _ := os.ReadFile(dest); string(data) != "payload" {
+		t.Errorf("quarantined content wrong: %q", data)
+	}
+	data, _ := os.ReadFile(filepath.Join(qdir, manifestName))
+	if strings.Contains(string(data), "payload") || !strings.Contains(string(data), dest) {
+		t.Errorf("manifest content wrong: %q", data)
+	}
+}
+
+func TestEnsureInfectedDir(t *testing.T) {
+	// Creates a missing directory as 0700
+	dir := filepath.Join(t.TempDir(), "infected")
+	if err := ensureInfectedDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("new dir: info=%v err=%v, want mode 700", info, err)
+	}
+
+	// Tightens an existing world-readable directory
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureInfectedDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(dir); info.Mode().Perm() != 0700 {
+		t.Errorf("existing dir mode = %o, want 700", info.Mode().Perm())
+	}
+
+	// Rejects a regular file in the way
+	file := filepath.Join(t.TempDir(), "infected")
+	if err := os.WriteFile(file, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureInfectedDir(file); err == nil {
+		t.Error("expected an error when the path is a regular file")
+	}
+}
+
+func TestExitCode(t *testing.T) {
+	tests := []struct {
+		name           string
+		infected, errs int64
+		interrupted    bool
+		want           int
+	}{
+		{"clean", 0, 0, false, 0},
+		{"infected", 2, 0, false, 1},
+		{"errors", 0, 3, false, 2},
+		{"infected and errors", 1, 1, false, 1},
+		{"interrupted clean", 0, 0, true, 130},
+		{"interrupted with errors", 0, 1, true, 130},
+		{"interrupted with infections", 1, 0, true, 1},
+	}
+	for _, tt := range tests {
+		if got := exitCode(tt.infected, tt.errs, tt.interrupted); got != tt.want {
+			t.Errorf("%s: exitCode = %d, want %d", tt.name, got, tt.want)
+		}
 	}
 }
